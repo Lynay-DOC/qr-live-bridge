@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<title>QR Live Bridge</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:#111827;color:#f9fafb;padding:18px;max-width:760px;margin:auto}
+h1{font-size:1.55rem;margin:.2rem 0}.muted{color:#aab4c5;font-size:.92rem;line-height:1.45}
+.panel{background:#1f2937;border:1px solid #374151;border-radius:16px;padding:16px;margin:14px 0}
+button,select,textarea{font:inherit;border-radius:10px;border:1px solid #64748b;padding:11px;background:#0f172a;color:#fff;width:100%;margin:5px 0}
+button{background:#2563eb;border:0;font-weight:650;cursor:pointer}button.secondary{background:#475569}button:disabled{opacity:.45}
+textarea{min-height:110px;overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:.78rem}
+label{display:block;font-weight:650;margin-top:8px}.hidden{display:none!important}
+video{width:100%;max-height:48vh;object-fit:cover;background:#000;border-radius:12px}
+#qrout{background:white;border-radius:12px;padding:12px;display:grid;place-items:center;min-height:250px}
+#qrout canvas,#qrout img{width:min(100%,420px);height:auto;image-rendering:pixelated}
+.status{padding:9px 12px;border-radius:10px;background:#0f172a;color:#bfdbfe;margin-top:10px;overflow-wrap:anywhere}
+.row{display:flex;gap:8px}.row>*{flex:1}
+small{color:#aab4c5}.pill{display:inline-block;background:#334155;padding:4px 8px;border-radius:999px;font-size:.78rem}
+</style>
+</head>
+<body>
+<h1>QR Live Bridge</h1>
+<p class="muted">Trasmette il contenuto testuale letto dalla fotocamera e ricrea il QR sull'altro dispositivo. Non trasmette immagini o video.</p>
+
+<div class="panel">
+<label>Modalità</label>
+<select id="mode"><option value="send">TRASMETTI · usa la fotocamera</option><option value="receive">RICEVI · mostra il QR</option></select>
+<p class="muted">Apri questa stessa pagina su entrambi i dispositivi. Per collegarli, scambiate i codici di connessione tramite la chat della videochiamata.</p>
+</div>
+
+<section id="sender" class="panel">
+<h2>Trasmettitore</h2>
+<video id="video" playsinline muted></video>
+<div class="row"><button id="startcam">Avvia fotocamera</button><button id="stopcam" class="secondary" disabled>Ferma</button></div>
+<div class="status" id="scanstatus">Fotocamera non avviata.</div>
+<p class="muted">Lettura ogni 100 ms; il testo rilevato viene inviato ripetutamente ogni 100 ms. Mantieni il QR fermo e ben illuminato.</p>
+</section>
+
+<section id="receiver" class="panel hidden">
+<h2>Ricevitore</h2>
+<div id="qrout"><span style="color:#334155">In attesa del primo QR…</span></div>
+<div class="status" id="recvstatus">Nessun dato ricevuto.</div>
+</section>
+
+<section class="panel">
+<h2>Collegamento tra dispositivi</h2>
+<p class="muted">1. Sul ricevitore premi “Crea risposta” e invia il codice generato al trasmettitore.<br>2. Sul trasmettitore incolla il codice ricevuto e premi “Applica risposta”.<br>3. Quando lo stato indica “Connesso”, avvia la fotocamera.</p>
+
+<div id="receive-setup">
+<button id="makeOffer">Crea codice di connessione (ricevitore)</button>
+<label for="offerOut">Codice da inviare al trasmettitore</label>
+<textarea id="offerOut" readonly placeholder="Qui comparirà il codice…"></textarea>
+<button class="secondary" data-copy="offerOut">Copia codice</button>
+<label for="answerIn">Incolla qui il codice di risposta ricevuto dal trasmettitore</label>
+<textarea id="answerIn" placeholder="Incolla il codice…"></textarea>
+<button id="applyAnswer">Applica risposta</button>
+</div>
+
+<div id="send-setup" class="hidden">
+<label for="offerIn">Incolla il codice di connessione ricevuto dal ricevitore</label>
+<textarea id="offerIn" placeholder="Incolla il codice…"></textarea>
+<button id="makeAnswer">Crea risposta</button>
+<label for="answerOut">Codice da inviare al ricevitore</label>
+<textarea id="answerOut" readonly placeholder="Qui comparirà il codice…"></textarea>
+<button class="secondary" data-copy="answerOut">Copia codice</button>
+</div>
+<div class="status" id="connstatus">Non connesso.</div>
+</section>
+
+<p class="muted"><b>Privacy:</b> la lettura del QR avviene sul dispositivo trasmittente. Il testo passa direttamente tramite WebRTC quando la rete lo consente. La procedura di collegamento usa uno scambio manuale di codici; non è necessario creare un account. Evita di condividere QR contenenti credenziali o dati sensibili su reti non fidate.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let pc=null,dc=null,stream=null,scanTimer=null,lastText="",lastDrawn="",scanCanvas=document.createElement('canvas'),scanCtx=scanCanvas.getContext('2d',{willReadFrequently:true});
+const rtcConfig={iceServers:[{urls:"stun:stun.l.google.com:19302"}]};
+function setConn(s){$('connstatus').textContent=s}
+function setMode(){const send=$('mode').value==='send';$('sender').classList.toggle('hidden',!send);$('receiver').classList.toggle('hidden',send);$('receive-setup').classList.toggle('hidden',send);$('send-setup').classList.toggle('hidden',!send)}
+$('mode').addEventListener('change',setMode);setMode();
+function newPC(){if(pc)pc.close();pc=new RTCPeerConnection(rtcConfig);pc.onconnectionstatechange=()=>setConn('Connessione: '+pc.connectionState);pc.oniceconnectionstatechange=()=>{if(pc.iceConnectionState==='failed')setConn('Connessione non riuscita: la rete potrebbe richiedere un server TURN.')};return pc}
+function waitIce(peer){return new Promise(resolve=>{if(peer.iceGatheringState==='complete')return resolve();const f=()=>{if(peer.iceGatheringState==='complete'){peer.removeEventListener('icegatheringstatechange',f);resolve()}};peer.addEventListener('icegatheringstatechange',f);setTimeout(resolve,9000)})}
+function pack(desc){return btoa(unescape(encodeURIComponent(JSON.stringify(desc))))}
+function unpack(s){return JSON.parse(decodeURIComponent(escape(atob(s.trim()))))}
+$('makeOffer').onclick=async()=>{try{const p=newPC();p.ondatachannel=e=>{dc=e.channel;wireChannel()};await p.setLocalDescription(await p.createOffer());setConn('Preparazione codice di connessione…');await waitIce(p);$('offerOut').value=pack(p.localDescription);setConn('Codice creato. Invialo al trasmettitore.')}catch(e){setConn('Errore: '+e.message)}};
+$('makeAnswer').onclick=async()=>{try{const p=newPC();p.ondatachannel=e=>{dc=e.channel;wireChannel()};await p.setRemoteDescription(unpack($('offerIn').value));const a=await p.createAnswer();await p.setLocalDescription(a);setConn('Preparazione risposta…');await waitIce(p);$('answerOut').value=pack(p.localDescription);setConn('Risposta creata. Inviala al ricevitore.')}catch(e){setConn('Errore: '+e.message)}};
+$('applyAnswer').onclick=async()=>{try{if(!pc)throw Error('Prima crea il codice di connessione sul ricevitore.');await pc.setRemoteDescription(unpack($('answerIn').value));setConn('Risposta applicata. Connessione in corso…')}catch(e){setConn('Errore: '+e.message)}};
+function wireChannel(){dc.onopen=()=>setConn('Connesso · pronto a trasmettere');dc.onclose=()=>setConn('Canale chiuso');dc.onmessage=e=>{try{const d=JSON.parse(e.data);if(d.t!==lastDrawn){lastDrawn=d.t;QRCode.toCanvas(d.t,{errorCorrectionLevel:'M',margin:2,width:420},(err,c)=>{if(!err){const box=$('qrout');box.innerHTML='';box.appendChild(c)}})}$('recvstatus').textContent='Ricevuto · '+new Date().toLocaleTimeString()+' · '+d.t.length+' caratteri'}catch(_){}}}
+document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{const t=$(b.dataset.copy).value;if(t)try{await navigator.clipboard.writeText(t);setConn('Codice copiato.')}catch(_){setConn('Seleziona e copia manualmente il codice.')}});
+async function startCamera(){if(!('mediaDevices'in navigator)||!navigator.mediaDevices.getUserMedia)throw Error('Fotocamera non disponibile: apri la pagina tramite HTTPS.');stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});$('video').srcObject=stream;await $('video').play();$('startcam').disabled=true;$('stopcam').disabled=false;scanTimer=setInterval(scan,100)}
+function stopCamera(){if(scanTimer)clearInterval(scanTimer);scanTimer=null;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;$('video').srcObject=null;$('startcam').disabled=false;$('stopcam').disabled=true;$('scanstatus').textContent='Fotocamera arrestata.'}
+function scan(){const v=$('video');if(v.readyState<2||!v.videoWidth)return;scanCanvas.width=v.videoWidth;scanCanvas.height=v.videoHeight;scanCtx.drawImage(v,0,0);const im=scanCtx.getImageData(0,0,scanCanvas.width,scanCanvas.height);const code=jsQR(im.data,im.width,im.height,{ inversionAttempts:'attemptBoth'});if(code&&code.data){lastText=code.data;$('scanstatus').textContent='QR rilevato · '+lastText.length+' caratteri · invio ogni 100 ms';if(dc&&dc.readyState==='open'){try{dc.send(JSON.stringify({t:lastText,ts:Date.now()}))}catch(e){}}}else{$('scanstatus').textContent='Inquadra un QR…'+(dc&&dc.readyState==='open'?' · collegato':' · non collegato')}}
+$('startcam').onclick=()=>startCamera().catch(e=>$('scanstatus').textContent='Errore: '+e.message);$('stopcam').onclick=stopCamera;
+window.addEventListener('beforeunload',()=>{stopCamera();if(pc)pc.close()});
+</script>
+</body></html>
