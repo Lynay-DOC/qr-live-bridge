@@ -1,405 +1,342 @@
 <!DOCTYPE html>
 <html lang="it">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>QR Live Bridge</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>QR Live Bridge</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --line: #334155; --text: #e2e8f0;
+    --muted: #94a3b8; --accent: #38bdf8; --ok: #4ade80; --err: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; justify-content: center; padding: 16px;
+  }
+  main { width: 100%; max-width: 560px; }
+  h1 { font-size: 1.5rem; margin: 8px 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 16px; font-size: .95rem; }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; }
+  .tabs button {
+    padding: 14px; font-size: 1rem; font-weight: 700; letter-spacing: .04em;
+    background: var(--card); color: var(--muted); border: 2px solid var(--line);
+    border-radius: 10px; cursor: pointer;
+  }
+  .tabs button.active { color: var(--bg); background: var(--accent); border-color: var(--accent); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  label { display: block; font-size: .9rem; color: var(--muted); margin-bottom: 6px; }
+  input[type=text] {
+    width: 100%; font-size: 2rem; letter-spacing: .5em; text-align: center;
+    padding: 10px; border-radius: 10px; border: 2px solid var(--line);
+    background: var(--bg); color: var(--text);
+  }
+  input[type=text]:focus { outline: none; border-color: var(--accent); }
+  button.primary {
+    width: 100%; margin-top: 12px; padding: 14px; font-size: 1rem; font-weight: 700;
+    border: 0; border-radius: 10px; background: var(--accent); color: var(--bg); cursor: pointer;
+  }
+  button.secondary {
+    width: 100%; margin-top: 8px; padding: 12px; font-size: .95rem; font-weight: 600;
+    border: 2px solid var(--line); border-radius: 10px; background: transparent; color: var(--text); cursor: pointer;
+  }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .status { margin-top: 12px; font-size: .95rem; min-height: 1.3em; color: var(--muted); }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+  .video-wrap { position: relative; border-radius: 10px; overflow: hidden; background: #000; margin-top: 12px; display: none; }
+  video { width: 100%; display: block; max-height: 55vh; object-fit: cover; }
+  .last { margin-top: 12px; font-size: .85rem; color: var(--muted); word-break: break-all; }
+  .last b { color: var(--text); }
+  #qrBox {
+    background: #fff; padding: 20px; border-radius: 12px; margin: 0 auto;
+    display: none; width: fit-content; max-width: 100%;
+  }
+  #qrBox canvas, #qrBox img { display: block; max-width: 100%; height: auto; }
+  .waiting { text-align: center; color: var(--muted); padding: 24px 0; }
+  .hidden { display: none !important; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 99px; background: var(--bg); border: 1px solid var(--line); font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>QR Live Bridge</h1>
+  <p class="sub">Inquadra un QR su un dispositivo e rivedilo subito su altri.</p>
 
-  <!-- Librerie esterne via CDN -->
-  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
+  <div class="tabs">
+    <button id="tabTx" class="active">TRASMETTI</button>
+    <button id="tabRx">RICEVI</button>
+  </div>
 
-  <style>
-    :root {
-      --bg: #0f172a;
-      --surface: #1e293b;
-      --surface-2: #273449;
-      --border: #334155;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
-      --success: #22c55e;
-      --warning: #f59e0b;
-      --danger: #ef4444;
-      --radius: 14px;
+  <!-- TRASMETTITORE -->
+  <section id="txView">
+    <div class="card">
+      <label for="txPin">PIN di 4 cifre</label>
+      <input id="txPin" type="text" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="off">
+      <button id="txStart" class="primary">Crea stanza e avvia trasmissione</button>
+      <div id="txStatus" class="status"></div>
+
+      <div id="txControls" class="hidden">
+        <p style="margin:12px 0 0">Stanza attiva: <span class="badge">PIN <b id="txPinShow"></b></span>
+          &nbsp;<span class="badge"><b id="txCount">0</b> ricevitori</span></p>
+        <button id="camBtn" class="secondary">Avvia fotocamera</button>
+        <button id="camSwitch" class="secondary hidden">Cambia fotocamera</button>
+        <button id="txStop" class="secondary">Chiudi stanza</button>
+      </div>
+
+      <div class="video-wrap" id="videoWrap"><video id="video" playsinline muted></video></div>
+      <div class="last" id="txLast"></div>
+    </div>
+  </section>
+
+  <!-- RICEVITORE -->
+  <section id="rxView" class="hidden">
+    <div class="card">
+      <div id="rxForm">
+        <label for="rxPin">PIN del trasmettitore</label>
+        <input id="rxPin" type="text" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="off">
+        <button id="rxStart" class="primary">Collegati</button>
+      </div>
+      <div id="rxStatus" class="status"></div>
+      <button id="rxStop" class="secondary hidden">Disconnetti</button>
+    </div>
+    <div class="card">
+      <div id="rxWaiting" class="waiting">Nessun QR ricevuto</div>
+      <div id="qrBox"></div>
+      <div class="last" id="rxText"></div>
+    </div>
+  </section>
+</main>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const PREFIX = "qrlivebridge-";
+  const SCAN_MS = 100;       // intervallo di scansione
+  const MIN_SEND_MS = 100;   // max 10 invii al secondo
+
+  /* ---------- Schede ---------- */
+  function showMode(mode) {
+    const tx = mode === "tx";
+    $("txView").classList.toggle("hidden", !tx);
+    $("rxView").classList.toggle("hidden", tx);
+    $("tabTx").classList.toggle("active", tx);
+    $("tabRx").classList.toggle("active", !tx);
+  }
+  $("tabTx").onclick = () => showMode("tx");
+  $("tabRx").onclick = () => showMode("rx");
+
+  function setStatus(el, msg, kind) {
+    el.textContent = msg || "";
+    el.className = "status" + (kind ? " " + kind : "");
+  }
+  function onlyDigits(input) {
+    input.addEventListener("input", () => { input.value = input.value.replace(/\D/g, "").slice(0, 4); });
+  }
+  onlyDigits($("txPin")); onlyDigits($("rxPin"));
+
+  /* =========================================================
+     TRASMETTITORE
+     ========================================================= */
+  let txPeer = null;
+  const txConns = new Set();
+  let stream = null, scanTimer = null, lastSent = "", lastSentAt = 0, lastValue = null;
+  let facing = "environment";
+  const video = $("video");
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+  function updateCount() {
+    let n = 0; txConns.forEach(c => { if (c.open) n++; });
+    $("txCount").textContent = n;
+  }
+
+  $("txStart").onclick = () => {
+    const pin = $("txPin").value;
+    if (!/^\d{4}$/.test(pin)) { setStatus($("txStatus"), "Inserisci un PIN di esattamente 4 cifre.", "err"); return; }
+    if (typeof Peer === "undefined") { setStatus($("txStatus"), "Libreria PeerJS non caricata: controlla la connessione.", "err"); return; }
+    closeTx();
+    setStatus($("txStatus"), "Creo la stanza…");
+    $("txStart").disabled = true;
+
+    txPeer = new Peer(PREFIX + pin);
+    txPeer.on("open", () => {
+      setStatus($("txStatus"), "Stanza creata. Avvia la fotocamera e inquadra un QR.", "ok");
+      $("txPinShow").textContent = pin;
+      $("txControls").classList.remove("hidden");
+      $("txStart").classList.add("hidden");
+      $("txPin").disabled = true;
+    });
+    txPeer.on("connection", (conn) => {
+      txConns.add(conn);
+      conn.on("open", () => {
+        updateCount();
+        if (lastValue !== null) conn.send(lastValue);   // allinea subito il nuovo ricevitore
+      });
+      conn.on("close", () => { txConns.delete(conn); updateCount(); });
+      conn.on("error", () => { txConns.delete(conn); updateCount(); });
+    });
+    txPeer.on("error", (err) => {
+      $("txStart").disabled = false;
+      if (err.type === "unavailable-id") {
+        setStatus($("txStatus"), "Questo PIN è già in uso. Scegline un altro.", "err");
+      } else {
+        setStatus($("txStatus"), "Errore di rete (" + err.type + ").", "err");
+      }
+    });
+    txPeer.on("disconnected", () => { try { txPeer.reconnect(); } catch (e) {} });
+  };
+
+  async function startCamera() {
+    stopCamera();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus($("txStatus"), "Fotocamera non disponibile (serve HTTPS).", "err"); return;
     }
-
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      $("videoWrap").style.display = "block";
+      $("camBtn").textContent = "Ferma fotocamera";
+      $("camSwitch").classList.remove("hidden");
+      setStatus($("txStatus"), "Fotocamera attiva: inquadra un QR code.", "ok");
+      scanTimer = setInterval(scanFrame, SCAN_MS);
+    } catch (e) {
+      setStatus($("txStatus"), "Impossibile usare la fotocamera: " + (e.name || e.message), "err");
     }
+  }
+  function stopCamera() {
+    if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    video.srcObject = null;
+    $("videoWrap").style.display = "none";
+    $("camBtn").textContent = "Avvia fotocamera";
+    $("camSwitch").classList.add("hidden");
+  }
+  $("camBtn").onclick = () => { stream ? stopCamera() : startCamera(); };
+  $("camSwitch").onclick = () => { facing = facing === "environment" ? "user" : "environment"; startCamera(); };
 
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      padding: 20px 14px 40px;
-      line-height: 1.5;
+  function scanFrame() {
+    if (!video.videoWidth) return;
+    // riduce la risoluzione per velocizzare l'analisi
+    const maxW = 640;
+    const scale = Math.min(1, maxW / video.videoWidth);
+    const w = Math.round(video.videoWidth * scale), h = Math.round(video.videoHeight * scale);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    ctx.drawImage(video, 0, 0, w, h);
+    let img;
+    try { img = ctx.getImageData(0, 0, w, h); } catch (e) { return; }
+    const code = jsQR(img.data, w, h, { inversionAttempts: "dontInvert" });
+    if (!code || !code.data) return;
+
+    const now = Date.now();
+    if (code.data === lastSent || now - lastSentAt < MIN_SEND_MS) return;
+    lastSent = code.data; lastSentAt = now; lastValue = code.data;
+    txConns.forEach(c => { if (c.open) c.send(code.data); });
+    const t = code.data.length > 200 ? code.data.slice(0, 200) + "…" : code.data;
+    $("txLast").innerHTML = "Ultimo QR trasmesso: <b></b>";
+    $("txLast").querySelector("b").textContent = t;
+    if (navigator.vibrate) navigator.vibrate(40);
+  }
+
+  function closeTx() {
+    stopCamera();
+    txConns.forEach(c => { try { c.close(); } catch (e) {} });
+    txConns.clear();
+    if (txPeer) { try { txPeer.destroy(); } catch (e) {} txPeer = null; }
+    lastSent = ""; lastValue = null;
+    $("txControls").classList.add("hidden");
+    $("txStart").classList.remove("hidden");
+    $("txStart").disabled = false;
+    $("txPin").disabled = false;
+    $("txLast").textContent = "";
+    updateCount();
+  }
+  $("txStop").onclick = () => { closeTx(); setStatus($("txStatus"), "Stanza chiusa."); };
+
+  /* =========================================================
+     RICEVITORE
+     ========================================================= */
+  let rxPeer = null, rxConn = null, rxPin = "", rxWanted = false, retryTimer = null;
+
+  function renderQR(text) {
+    const box = $("qrBox");
+    box.innerHTML = "";
+    const size = Math.max(180, Math.min(460, window.innerWidth - 90));
+    try {
+      new QRCode(box, {
+        text: text, width: size, height: size,
+        colorDark: "#000000", colorLight: "#ffffff",
+        correctLevel: QRCode.CorrectLevel.L
+      });
+      box.style.display = "block";
+      $("rxWaiting").classList.add("hidden");
+      $("rxText").textContent = "";
+    } catch (e) {
+      box.style.display = "none";
+      $("rxWaiting").classList.remove("hidden");
+      $("rxWaiting").textContent = "Contenuto troppo lungo per essere mostrato come QR.";
     }
+    const t = text.length > 300 ? text.slice(0, 300) + "…" : text;
+    $("rxText").innerHTML = "Contenuto: <b></b>";
+    $("rxText").querySelector("b").textContent = t;
+  }
 
-    .app-container {
-      width: 100%;
-      max-width: 680px;
-    }
+  function connectRx() {
+    if (!rxWanted) return;
+    setStatus($("rxStatus"), "Cerco la stanza " + rxPin + "…");
+    if (rxPeer) { try { rxPeer.destroy(); } catch (e) {} rxPeer = null; }
+    rxPeer = new Peer();
+    rxPeer.on("open", () => {
+      rxConn = rxPeer.connect(PREFIX + rxPin, { reliable: true });
+      rxConn.on("open", () => setStatus($("rxStatus"), "Collegato alla stanza " + rxPin + ". In attesa di QR…", "ok"));
+      rxConn.on("data", (d) => { if (typeof d === "string") renderQR(d); });
+      rxConn.on("close", () => scheduleRetry("Collegamento perso. Riprovo…"));
+      rxConn.on("error", () => scheduleRetry("Errore di collegamento. Riprovo…"));
+    });
+    rxPeer.on("error", (err) => {
+      if (err.type === "peer-unavailable") scheduleRetry("Stanza " + rxPin + " non trovata. Riprovo…");
+      else scheduleRetry("Errore di rete (" + err.type + "). Riprovo…");
+    });
+  }
+  function scheduleRetry(msg) {
+    if (!rxWanted) return;
+    setStatus($("rxStatus"), msg, "err");
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connectRx, 3000);
+  }
 
-    header {
-      text-align: center;
-      margin-bottom: 20px;
-    }
+  $("rxStart").onclick = () => {
+    const pin = $("rxPin").value;
+    if (!/^\d{4}$/.test(pin)) { setStatus($("rxStatus"), "Inserisci un PIN di esattamente 4 cifre.", "err"); return; }
+    if (typeof Peer === "undefined") { setStatus($("rxStatus"), "Libreria PeerJS non caricata: controlla la connessione.", "err"); return; }
+    rxPin = pin; rxWanted = true;
+    $("rxForm").classList.add("hidden");
+    $("rxStop").classList.remove("hidden");
+    connectRx();
+  };
+  $("rxStop").onclick = () => {
+    rxWanted = false; clearTimeout(retryTimer);
+    if (rxConn) { try { rxConn.close(); } catch (e) {} rxConn = null; }
+    if (rxPeer) { try { rxPeer.destroy(); } catch (e) {} rxPeer = null; }
+    $("rxForm").classList.remove("hidden");
+    $("rxStop").classList.add("hidden");
+    $("qrBox").style.display = "none"; $("qrBox").innerHTML = "";
+    $("rxWaiting").classList.remove("hidden"); $("rxWaiting").textContent = "Nessun QR ricevuto";
+    $("rxText").textContent = "";
+    setStatus($("rxStatus"), "Disconnesso.");
+  };
 
-    header h1 {
-      font-size: 1.75rem;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 10px;
-    }
-
-    header p {
-      color: var(--muted);
-      font-size: 0.92rem;
-      margin-top: 4px;
-    }
-
-    /* Selettore modalità */
-    .mode-tabs {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 8px;
-      background: var(--surface);
-      padding: 6px;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
-      margin-bottom: 18px;
-    }
-
-    .mode-tab {
-      border: none;
-      background: transparent;
-      color: var(--muted);
-      font-size: 0.95rem;
-      font-weight: 700;
-      padding: 12px 10px;
-      border-radius: 10px;
-      cursor: pointer;
-      transition: all 0.18s ease;
-      letter-spacing: 0.03em;
-    }
-
-    .mode-tab:hover {
-      color: var(--text);
-    }
-
-    .mode-tab.active {
-      background: var(--primary);
-      color: #fff;
-      box-shadow: 0 4px 12px rgba(59, 130, 246, 0.35);
-    }
-
-    /* Card */
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 20px;
-      margin-bottom: 16px;
-    }
-
-    .card-title {
-      font-size: 1.05rem;
-      font-weight: 700;
-      margin-bottom: 12px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-
-    /* Form & controlli */
-    .pin-row {
-      display: flex;
-      gap: 10px;
-      align-items: stretch;
-      flex-wrap: wrap;
-    }
-
-    .pin-input {
-      width: 150px;
-      font-size: 1.5rem;
-      font-weight: 800;
-      letter-spacing: 0.25em;
-      text-align: center;
-      padding: 10px 12px;
-      border-radius: 10px;
-      border: 2px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-      outline: none;
-      transition: border-color 0.18s;
-    }
-
-    .pin-input:focus {
-      border-color: var(--primary);
-    }
-
-    .pin-input:disabled {
-      opacity: 0.6;
-      cursor: not-allowed;
-    }
-
-    .btn {
-      border: none;
-      border-radius: 10px;
-      padding: 12px 18px;
-      font-size: 0.95rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.18s ease;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      text-decoration: none;
-    }
-
-    .btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
-
-    .btn-primary {
-      background: var(--primary);
-      color: #fff;
-      flex: 1;
-      min-width: 200px;
-    }
-
-    .btn-primary:hover:not(:disabled) {
-      background: var(--primary-hover);
-    }
-
-    .btn-secondary {
-      background: var(--surface-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-    }
-
-    .btn-secondary:hover:not(:disabled) {
-      background: #334155;
-    }
-
-    .btn-success {
-      background: #16a34a;
-      color: #fff;
-    }
-
-    .btn-success:hover:not(:disabled) {
-      background: #15803d;
-    }
-
-    .btn-danger {
-      background: #dc2626;
-      color: #fff;
-    }
-
-    .btn-danger:hover:not(:disabled) {
-      background: #b91c1c;
-    }
-
-    /* Status badge */
-    .status-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-top: 14px;
-      padding: 10px 14px;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      font-size: 0.88rem;
-    }
-
-    .status-indicator {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-weight: 600;
-    }
-
-    .dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--muted);
-      flex-shrink: 0;
-    }
-
-    .dot.connecting {
-      background: var(--warning);
-      box-shadow: 0 0 8px var(--warning);
-    }
-
-    .dot.active {
-      background: var(--success);
-      box-shadow: 0 0 8px var(--success);
-    }
-
-    .dot.error {
-      background: var(--danger);
-      box-shadow: 0 0 8px var(--danger);
-    }
-
-    .pill {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 0.8rem;
-      color: var(--text);
-      font-weight: 600;
-    }
-
-    /* Area fotocamera */
-    .camera-controls {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-      margin-bottom: 14px;
-    }
-
-    .video-wrapper {
-      position: relative;
-      width: 100%;
-      background: #020617;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      overflow: hidden;
-      aspect-ratio: 4 / 3;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    .video-wrapper video {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-    }
-
-    .video-wrapper canvas.overlay {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      pointer-events: none;
-    }
-
-    .video-placeholder {
-      position: absolute;
-      inset: 0;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      color: var(--muted);
-      text-align: center;
-      padding: 20px;
-      font-size: 0.92rem;
-    }
-
-    /* Box contenuto decodificato */
-    .decoded-box {
-      margin-top: 14px;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-    }
-
-    .decoded-label {
-      font-size: 0.78rem;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--muted);
-      margin-bottom: 6px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    .decoded-text {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.9rem;
-      word-break: break-all;
-      white-space: pre-wrap;
-      color: #e2e8f0;
-      max-height: 140px;
-      overflow-y: auto;
-    }
-
-    /* Area ricevitore QR */
-    .qr-stage {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      min-height: 320px;
-      background: var(--bg);
-      border: 1px dashed var(--border);
-      border-radius: 12px;
-      padding: 20px;
-      text-align: center;
-    }
-
-    .qr-stage.has-qr {
-      border-style: solid;
-      background: #ffffff;
-      color: #0f172a;
-      transition: transform 0.15s ease;
-    }
-
-    .qr-stage.pulse {
-      animation: qrPulse 0.35s ease;
-    }
-
-    @keyframes qrPulse {
-      0% { transform: scale(0.98); }
-      50% { transform: scale(1.01); }
-      100% { transform: scale(1); }
-    }
-
-    .qr-stage img {
-      max-width: 100%;
-      width: 300px;
-      height: auto;
-      image-rendering: pixelated;
-      display: block;
-    }
-
-    .qr-waiting {
-      color: var(--muted);
-      font-size: 0.95rem;
-    }
-
-    .receiver-actions {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-      margin-top: 12px;
-    }
-
-    .alert-warning {
-      background: rgb
+  window.addEventListener("beforeunload", () => { closeTx(); });
+})();
+</script>
+</body>
+</html>
