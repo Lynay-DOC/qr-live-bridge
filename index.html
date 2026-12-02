@@ -155,44 +155,68 @@
   onlyDigits($("txPin")); onlyDigits($("rxPin"));
 
   /* ---------- Relay MQTT (canale di riserva) ---------- */
-  function makeRelay(topic, isTx, onState, onText) {
-    let client = null, stopped = false, idx = 0, connected = false;
-    function connect() {
+  // Si collega a TUTTI i broker insieme: pubblica su tutti e ascolta su tutti,
+  // così trasmettitore e ricevitore si incontrano anche se uno dei broker non risponde.
+  function makeRelay(topic, isTx, onState, onText, onPresence) {
+    const statusTopic = topic + "/s";
+    let stopped = false, lastPub = null;
+    const nodes = BROKERS.map(url => ({ url: url, client: null, connected: false, present: false }));
+
+    function agg() {
+      const n = nodes.filter(x => x.connected).length;
+      onState(n > 0 ? "ok" : "retry", n);
+      if (onPresence) onPresence(nodes.some(x => x.connected && x.present), n > 0);
+    }
+    function start(node) {
       if (stopped) return;
-      if (typeof mqtt === "undefined") { onState("missing"); return; }
-      const url = BROKERS[idx % BROKERS.length];
-      onState("connecting");
+      if (typeof mqtt === "undefined") { onState("missing", 0); return; }
       const opts = { clientId: "qrlb_" + Math.random().toString(16).slice(2), connectTimeout: 6000, reconnectPeriod: 0, clean: true };
-      if (isTx) opts.will = { topic: topic, payload: "", retain: true, qos: 0 };
-      let c, ok = false;
-      try { c = mqtt.connect(url, opts); } catch (e) { idx++; setTimeout(connect, 1500); return; }
-      client = c;
+      if (isTx) opts.will = { topic: statusTopic, payload: "0", retain: true, qos: 0 };
+      let c;
+      try { c = mqtt.connect(node.url, opts); } catch (e) { setTimeout(() => start(node), 3000); return; }
+      node.client = c;
       c.on("connect", () => {
-        ok = true; connected = true; onState("ok");
-        if (!isTx) c.subscribe(topic, { qos: 0 });
+        node.connected = true;
+        if (isTx) {
+          c.publish(statusTopic, "1", { retain: true });
+          if (lastPub !== null) c.publish(topic, lastPub, { retain: true });
+        } else {
+          c.subscribe([topic, statusTopic], { qos: 0 });
+        }
+        agg();
       });
       c.on("message", (t, payload) => {
         const text = payload.toString();
+        if (t === statusTopic) { node.present = (text === "1"); agg(); return; }
         if (text && onText) onText(text);
       });
       c.on("error", () => {});
       c.on("close", () => {
-        connected = false;
+        node.connected = false; node.present = false;
         try { c.end(true); } catch (e) {}
         if (stopped) return;
-        if (!ok) idx++;
-        onState("retry");
-        setTimeout(connect, ok ? 1500 : 1200);
+        agg();
+        setTimeout(() => start(node), 2000);
       });
     }
-    connect();
+    onState("connecting", 0);
+    nodes.forEach(start);
     return {
-      publish(text) { if (client && connected) { try { client.publish(topic, text, { retain: true, qos: 0 }); } catch (e) {} } },
+      publish(text) {
+        lastPub = text;
+        nodes.forEach(n => { if (n.connected) { try { n.client.publish(topic, text, { retain: true, qos: 0 }); } catch (e) {} } });
+      },
       stop() {
         stopped = true;
-        if (client) {
-          try { if (connected && isTx) client.publish(topic, "", { retain: true }); client.end(true); } catch (e) {}
-        }
+        nodes.forEach(n => {
+          try {
+            if (n.connected && isTx) {
+              n.client.publish(statusTopic, "0", { retain: true });
+              n.client.publish(topic, "", { retain: true });
+            }
+            n.client.end(!n.connected);
+          } catch (e) {}
+        });
       }
     };
   }
@@ -214,8 +238,9 @@
     $("txCount").textContent = openConns();
     $("txChan").textContent = "Collegamento diretto: " + webState + "  ·  Relay internet: " + relayState;
   }
-  function relayLabel(st) {
-    return ({ connecting: "connessione…", ok: "connesso", retry: "nuovo tentativo…", missing: "libreria non caricata" })[st] || st;
+  function relayLabel(st, n) {
+    if (st === "ok") return "connesso (" + n + " su " + BROKERS.length + " server)";
+    return ({ connecting: "connessione…", retry: "nuovo tentativo…", missing: "libreria non caricata" })[st] || st;
   }
 
   $("txStart").onclick = () => {
@@ -231,14 +256,11 @@
     $("txStart").classList.add("hidden");
 
     // canale di riserva: sempre attivo
-    txRelay = makeRelay(TOPIC(pin), true, (st) => {
-      relayState = relayLabel(st);
-      if (st === "ok") {
-        setStatus($("txStatus"), "Stanza attiva. Avvia la fotocamera e inquadra un QR.", "ok");
-        if (lastValue !== null && txRelay) txRelay.publish(lastValue);
-      }
+    txRelay = makeRelay(TOPIC(pin), true, (st, n) => {
+      relayState = relayLabel(st, n);
+      if (st === "ok") setStatus($("txStatus"), "Stanza attiva. Avvia la fotocamera e inquadra un QR.", "ok");
       updateTxChan();
-    }, null);
+    }, null, null);
 
     // collegamento diretto (WebRTC via PeerJS)
     if (typeof Peer === "undefined") {
@@ -344,13 +366,15 @@
      RICEVITORE
      ========================================================= */
   let rxPeer = null, rxConn = null, rxRelay = null, rxPin = "", rxWanted = false, retryTimer = null;
-  let rxWeb = "—", rxRel = "—", lastRendered = null;
+  let rxWeb = "—", rxRel = "—", rxPresent = null, lastRendered = null;
 
   function updateRxChan() {
-    $("rxChan").textContent = "Collegamento diretto: " + rxWeb + "  ·  Relay internet: " + rxRel;
-    const any = rxWeb === "collegato" || rxRel === "connesso";
+    const pres = rxPresent === null ? "" : (rxPresent ? "  ·  Trasmettitore: online" : "  ·  Trasmettitore: non rilevato");
+    $("rxChan").textContent = "Collegamento diretto: " + rxWeb + "  ·  Relay internet: " + rxRel + pres;
     if (!rxWanted) return;
-    if (any) setStatus($("rxStatus"), "Stanza " + rxPin + ": in ascolto, in attesa di QR…", "ok");
+    const relayOk = rxRel.indexOf("connesso") === 0;
+    if (rxWeb === "collegato" || (relayOk && rxPresent)) setStatus($("rxStatus"), "Trasmettitore trovato: in attesa di QR…", "ok");
+    else if (relayOk) setStatus($("rxStatus"), "Relay connesso, ma il trasmettitore con PIN " + rxPin + " non è rilevato. Controlla PIN e che la stanza sia attiva.");
     else setStatus($("rxStatus"), "Cerco la stanza " + rxPin + "…");
   }
 
@@ -409,7 +433,8 @@
     $("rxForm").classList.add("hidden");
     $("rxStop").classList.remove("hidden");
     rxRel = "connessione…"; updateRxChan();
-    rxRelay = makeRelay(TOPIC(pin), false, (st) => { rxRel = relayLabel(st); updateRxChan(); }, renderQR);
+    rxPresent = null;
+    rxRelay = makeRelay(TOPIC(pin), false, (st, n) => { rxRel = relayLabel(st, n); updateRxChan(); }, renderQR, (p, up) => { rxPresent = up ? p : null; updateRxChan(); });
     connectWeb();
   };
   $("rxStop").onclick = () => {
