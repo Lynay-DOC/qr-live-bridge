@@ -79,7 +79,8 @@
 
       <div id="txControls" class="hidden">
         <p style="margin:12px 0 0">Stanza attiva: <span class="badge">PIN <b id="txPinShow"></b></span>
-          &nbsp;<span class="badge"><b id="txCount">0</b> ricevitori</span></p>
+          &nbsp;<span class="badge"><b id="txCount">0</b> collegamenti diretti</span></p>
+        <div class="last" id="txChan"></div>
         <button id="camBtn" class="secondary">Avvia fotocamera</button>
         <button id="camSwitch" class="secondary hidden">Cambia fotocamera</button>
         <button id="txStop" class="secondary">Chiudi stanza</button>
@@ -99,6 +100,7 @@
         <button id="rxStart" class="primary">Collegati</button>
       </div>
       <div id="rxStatus" class="status"></div>
+      <div class="last" id="rxChan"></div>
       <button id="rxStop" class="secondary hidden">Disconnetti</button>
     </div>
     <div class="card">
@@ -112,13 +114,25 @@
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
   const PREFIX = "qrlivebridge-";
+  const TOPIC = (pin) => "qrlivebridge/v1/" + pin;
   const SCAN_MS = 100;       // intervallo di scansione
   const MIN_SEND_MS = 100;   // max 10 invii al secondo
+  const PEER_OPTS = {
+    debug: 0,
+    config: { iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:global.stun.twilio.com:3478" }
+    ] }
+  };
+  // broker MQTT pubblici (WebSocket sicuro): canale di riserva se il collegamento diretto non funziona
+  const BROKERS = ["wss://broker.hivemq.com:8884/mqtt", "wss://broker.emqx.io:8084/mqtt"];
 
   /* ---------- Schede ---------- */
   function showMode(mode) {
@@ -140,56 +154,119 @@
   }
   onlyDigits($("txPin")); onlyDigits($("rxPin"));
 
+  /* ---------- Relay MQTT (canale di riserva) ---------- */
+  function makeRelay(topic, isTx, onState, onText) {
+    let client = null, stopped = false, idx = 0, connected = false;
+    function connect() {
+      if (stopped) return;
+      if (typeof mqtt === "undefined") { onState("missing"); return; }
+      const url = BROKERS[idx % BROKERS.length];
+      onState("connecting");
+      const opts = { clientId: "qrlb_" + Math.random().toString(16).slice(2), connectTimeout: 6000, reconnectPeriod: 0, clean: true };
+      if (isTx) opts.will = { topic: topic, payload: "", retain: true, qos: 0 };
+      let c, ok = false;
+      try { c = mqtt.connect(url, opts); } catch (e) { idx++; setTimeout(connect, 1500); return; }
+      client = c;
+      c.on("connect", () => {
+        ok = true; connected = true; onState("ok");
+        if (!isTx) c.subscribe(topic, { qos: 0 });
+      });
+      c.on("message", (t, payload) => {
+        const text = payload.toString();
+        if (text && onText) onText(text);
+      });
+      c.on("error", () => {});
+      c.on("close", () => {
+        connected = false;
+        try { c.end(true); } catch (e) {}
+        if (stopped) return;
+        if (!ok) idx++;
+        onState("retry");
+        setTimeout(connect, ok ? 1500 : 1200);
+      });
+    }
+    connect();
+    return {
+      publish(text) { if (client && connected) { try { client.publish(topic, text, { retain: true, qos: 0 }); } catch (e) {} } },
+      stop() {
+        stopped = true;
+        if (client) {
+          try { if (connected && isTx) client.publish(topic, "", { retain: true }); client.end(true); } catch (e) {}
+        }
+      }
+    };
+  }
+
   /* =========================================================
      TRASMETTITORE
      ========================================================= */
-  let txPeer = null;
+  let txPeer = null, txRelay = null;
   const txConns = new Set();
+  let webState = "—", relayState = "—";
   let stream = null, scanTimer = null, lastSent = "", lastSentAt = 0, lastValue = null;
   let facing = "environment";
   const video = $("video");
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
-  function updateCount() {
-    let n = 0; txConns.forEach(c => { if (c.open) n++; });
-    $("txCount").textContent = n;
+  function openConns() { let n = 0; txConns.forEach(c => { if (c.open) n++; }); return n; }
+  function updateTxChan() {
+    $("txCount").textContent = openConns();
+    $("txChan").textContent = "Collegamento diretto: " + webState + "  ·  Relay internet: " + relayState;
+  }
+  function relayLabel(st) {
+    return ({ connecting: "connessione…", ok: "connesso", retry: "nuovo tentativo…", missing: "libreria non caricata" })[st] || st;
   }
 
   $("txStart").onclick = () => {
     const pin = $("txPin").value;
     if (!/^\d{4}$/.test(pin)) { setStatus($("txStatus"), "Inserisci un PIN di esattamente 4 cifre.", "err"); return; }
-    if (typeof Peer === "undefined") { setStatus($("txStatus"), "Libreria PeerJS non caricata: controlla la connessione.", "err"); return; }
     closeTx();
-    setStatus($("txStatus"), "Creo la stanza…");
     $("txStart").disabled = true;
+    setStatus($("txStatus"), "Creo la stanza…");
+    webState = "connessione…"; relayState = "connessione…";
+    $("txPinShow").textContent = pin;
+    $("txPin").disabled = true;
+    $("txControls").classList.remove("hidden");
+    $("txStart").classList.add("hidden");
 
-    txPeer = new Peer(PREFIX + pin);
-    txPeer.on("open", () => {
-      setStatus($("txStatus"), "Stanza creata. Avvia la fotocamera e inquadra un QR.", "ok");
-      $("txPinShow").textContent = pin;
-      $("txControls").classList.remove("hidden");
-      $("txStart").classList.add("hidden");
-      $("txPin").disabled = true;
-    });
-    txPeer.on("connection", (conn) => {
-      txConns.add(conn);
-      conn.on("open", () => {
-        updateCount();
-        if (lastValue !== null) conn.send(lastValue);   // allinea subito il nuovo ricevitore
-      });
-      conn.on("close", () => { txConns.delete(conn); updateCount(); });
-      conn.on("error", () => { txConns.delete(conn); updateCount(); });
-    });
-    txPeer.on("error", (err) => {
-      $("txStart").disabled = false;
-      if (err.type === "unavailable-id") {
-        setStatus($("txStatus"), "Questo PIN è già in uso. Scegline un altro.", "err");
-      } else {
-        setStatus($("txStatus"), "Errore di rete (" + err.type + ").", "err");
+    // canale di riserva: sempre attivo
+    txRelay = makeRelay(TOPIC(pin), true, (st) => {
+      relayState = relayLabel(st);
+      if (st === "ok") {
+        setStatus($("txStatus"), "Stanza attiva. Avvia la fotocamera e inquadra un QR.", "ok");
+        if (lastValue !== null && txRelay) txRelay.publish(lastValue);
       }
-    });
-    txPeer.on("disconnected", () => { try { txPeer.reconnect(); } catch (e) {} });
+      updateTxChan();
+    }, null);
+
+    // collegamento diretto (WebRTC via PeerJS)
+    if (typeof Peer === "undefined") {
+      webState = "libreria non caricata"; updateTxChan();
+    } else {
+      txPeer = new Peer(PREFIX + pin, PEER_OPTS);
+      txPeer.on("open", () => {
+        webState = "attivo";
+        setStatus($("txStatus"), "Stanza attiva. Avvia la fotocamera e inquadra un QR.", "ok");
+        updateTxChan();
+      });
+      txPeer.on("connection", (conn) => {
+        txConns.add(conn);
+        conn.on("open", () => { updateTxChan(); if (lastValue !== null) conn.send(lastValue); });
+        conn.on("close", () => { txConns.delete(conn); updateTxChan(); });
+        conn.on("error", () => { txConns.delete(conn); updateTxChan(); });
+      });
+      txPeer.on("error", (err) => {
+        if (err.type === "unavailable-id") {
+          closeTx();
+          setStatus($("txStatus"), "Questo PIN è già in uso. Scegline un altro.", "err");
+        } else {
+          webState = "non disponibile (" + err.type + ")"; updateTxChan();
+        }
+      });
+      txPeer.on("disconnected", () => { try { txPeer.reconnect(); } catch (e) {} });
+    }
+    updateTxChan();
   };
 
   async function startCamera() {
@@ -226,7 +303,6 @@
 
   function scanFrame() {
     if (!video.videoWidth) return;
-    // riduce la risoluzione per velocizzare l'analisi
     const maxW = 640;
     const scale = Math.min(1, maxW / video.videoWidth);
     const w = Math.round(video.videoWidth * scale), h = Math.round(video.videoHeight * scale);
@@ -241,6 +317,7 @@
     if (code.data === lastSent || now - lastSentAt < MIN_SEND_MS) return;
     lastSent = code.data; lastSentAt = now; lastValue = code.data;
     txConns.forEach(c => { if (c.open) c.send(code.data); });
+    if (txRelay) txRelay.publish(code.data);
     const t = code.data.length > 200 ? code.data.slice(0, 200) + "…" : code.data;
     $("txLast").innerHTML = "Ultimo QR trasmesso: <b></b>";
     $("txLast").querySelector("b").textContent = t;
@@ -252,22 +329,34 @@
     txConns.forEach(c => { try { c.close(); } catch (e) {} });
     txConns.clear();
     if (txPeer) { try { txPeer.destroy(); } catch (e) {} txPeer = null; }
+    if (txRelay) { txRelay.stop(); txRelay = null; }
     lastSent = ""; lastValue = null;
     $("txControls").classList.add("hidden");
     $("txStart").classList.remove("hidden");
     $("txStart").disabled = false;
     $("txPin").disabled = false;
     $("txLast").textContent = "";
-    updateCount();
+    $("txChan").textContent = "";
   }
   $("txStop").onclick = () => { closeTx(); setStatus($("txStatus"), "Stanza chiusa."); };
 
   /* =========================================================
      RICEVITORE
      ========================================================= */
-  let rxPeer = null, rxConn = null, rxPin = "", rxWanted = false, retryTimer = null;
+  let rxPeer = null, rxConn = null, rxRelay = null, rxPin = "", rxWanted = false, retryTimer = null;
+  let rxWeb = "—", rxRel = "—", lastRendered = null;
+
+  function updateRxChan() {
+    $("rxChan").textContent = "Collegamento diretto: " + rxWeb + "  ·  Relay internet: " + rxRel;
+    const any = rxWeb === "collegato" || rxRel === "connesso";
+    if (!rxWanted) return;
+    if (any) setStatus($("rxStatus"), "Stanza " + rxPin + ": in ascolto, in attesa di QR…", "ok");
+    else setStatus($("rxStatus"), "Cerco la stanza " + rxPin + "…");
+  }
 
   function renderQR(text) {
+    if (text === lastRendered && $("qrBox").style.display === "block") return;  // già mostrato (arriva da due canali)
+    lastRendered = text;
     const box = $("qrBox");
     box.innerHTML = "";
     const size = Math.max(180, Math.min(460, window.innerWidth - 90));
@@ -279,7 +368,6 @@
       });
       box.style.display = "block";
       $("rxWaiting").classList.add("hidden");
-      $("rxText").textContent = "";
     } catch (e) {
       box.style.display = "none";
       $("rxWaiting").classList.remove("hidden");
@@ -290,48 +378,51 @@
     $("rxText").querySelector("b").textContent = t;
   }
 
-  function connectRx() {
+  function connectWeb() {
     if (!rxWanted) return;
-    setStatus($("rxStatus"), "Cerco la stanza " + rxPin + "…");
+    if (typeof Peer === "undefined") { rxWeb = "libreria non caricata"; updateRxChan(); return; }
+    rxWeb = "ricerca…"; updateRxChan();
     if (rxPeer) { try { rxPeer.destroy(); } catch (e) {} rxPeer = null; }
-    rxPeer = new Peer();
+    rxPeer = new Peer(PEER_OPTS);
     rxPeer.on("open", () => {
       rxConn = rxPeer.connect(PREFIX + rxPin, { reliable: true });
-      rxConn.on("open", () => setStatus($("rxStatus"), "Collegato alla stanza " + rxPin + ". In attesa di QR…", "ok"));
+      rxConn.on("open", () => { rxWeb = "collegato"; updateRxChan(); });
       rxConn.on("data", (d) => { if (typeof d === "string") renderQR(d); });
-      rxConn.on("close", () => scheduleRetry("Collegamento perso. Riprovo…"));
-      rxConn.on("error", () => scheduleRetry("Errore di collegamento. Riprovo…"));
+      rxConn.on("close", () => retryWeb("collegamento perso, riprovo…"));
+      rxConn.on("error", () => retryWeb("errore, riprovo…"));
     });
     rxPeer.on("error", (err) => {
-      if (err.type === "peer-unavailable") scheduleRetry("Stanza " + rxPin + " non trovata. Riprovo…");
-      else scheduleRetry("Errore di rete (" + err.type + "). Riprovo…");
+      retryWeb(err.type === "peer-unavailable" ? "stanza non trovata, riprovo…" : "non disponibile (" + err.type + "), riprovo…");
     });
   }
-  function scheduleRetry(msg) {
+  function retryWeb(msg) {
     if (!rxWanted) return;
-    setStatus($("rxStatus"), msg, "err");
+    rxWeb = msg; updateRxChan();
     clearTimeout(retryTimer);
-    retryTimer = setTimeout(connectRx, 3000);
+    retryTimer = setTimeout(connectWeb, 4000);
   }
 
   $("rxStart").onclick = () => {
     const pin = $("rxPin").value;
     if (!/^\d{4}$/.test(pin)) { setStatus($("rxStatus"), "Inserisci un PIN di esattamente 4 cifre.", "err"); return; }
-    if (typeof Peer === "undefined") { setStatus($("rxStatus"), "Libreria PeerJS non caricata: controlla la connessione.", "err"); return; }
-    rxPin = pin; rxWanted = true;
+    rxPin = pin; rxWanted = true; lastRendered = null;
     $("rxForm").classList.add("hidden");
     $("rxStop").classList.remove("hidden");
-    connectRx();
+    rxRel = "connessione…"; updateRxChan();
+    rxRelay = makeRelay(TOPIC(pin), false, (st) => { rxRel = relayLabel(st); updateRxChan(); }, renderQR);
+    connectWeb();
   };
   $("rxStop").onclick = () => {
     rxWanted = false; clearTimeout(retryTimer);
     if (rxConn) { try { rxConn.close(); } catch (e) {} rxConn = null; }
     if (rxPeer) { try { rxPeer.destroy(); } catch (e) {} rxPeer = null; }
+    if (rxRelay) { rxRelay.stop(); rxRelay = null; }
     $("rxForm").classList.remove("hidden");
     $("rxStop").classList.add("hidden");
     $("qrBox").style.display = "none"; $("qrBox").innerHTML = "";
     $("rxWaiting").classList.remove("hidden"); $("rxWaiting").textContent = "Nessun QR ricevuto";
-    $("rxText").textContent = "";
+    $("rxText").textContent = ""; $("rxChan").textContent = "";
+    lastRendered = null;
     setStatus($("rxStatus"), "Disconnesso.");
   };
 
