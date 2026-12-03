@@ -75,6 +75,11 @@
       <label for="txPin">PIN di 4 cifre</label>
       <input id="txPin" type="text" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="off">
       <button id="txStart" class="primary">Crea stanza e avvia trasmissione</button>
+      <div id="txPicker">
+        <button id="txRoomsBtn" class="secondary">Vedi stanze occupate</button>
+        <button id="txFreeBtn" class="secondary">Scegli un PIN libero</button>
+        <div class="last" id="txRooms"></div>
+      </div>
       <div id="txStatus" class="status"></div>
 
       <div id="txControls" class="hidden">
@@ -221,6 +226,36 @@
     };
   }
 
+  /* ---------- Elenco stanze occupate ---------- */
+  // Ascolta lo stato (retained) di tutte le stanze sui broker per qualche secondo.
+  function scanRooms(ms) {
+    return new Promise((resolve) => {
+      const found = new Set();
+      if (typeof mqtt === "undefined") { resolve(found); return; }
+      const clients = [];
+      let done = false;
+      function finish() {
+        if (done) return; done = true;
+        clients.forEach(c => { try { c.end(true); } catch (e) {} });
+        resolve(found);
+      }
+      BROKERS.forEach(url => {
+        try {
+          const c = mqtt.connect(url, { clientId: "qrlb_scan_" + Math.random().toString(16).slice(2), connectTimeout: 5000, reconnectPeriod: 0, clean: true });
+          clients.push(c);
+          c.on("connect", () => c.subscribe("qrlivebridge/v1/+/s", { qos: 0 }));
+          c.on("message", (t, payload) => {
+            const pin = t.split("/")[2];
+            if (!/^\d{4}$/.test(pin)) return;
+            if (payload.toString() === "1") found.add(pin); else found.delete(pin);
+          });
+          c.on("error", () => {});
+        } catch (e) {}
+      });
+      setTimeout(finish, ms);
+    });
+  }
+
   /* =========================================================
      TRASMETTITORE
      ========================================================= */
@@ -243,17 +278,26 @@
     return ({ connecting: "connessione…", retry: "nuovo tentativo…", missing: "libreria non caricata" })[st] || st;
   }
 
-  $("txStart").onclick = () => {
+  $("txStart").onclick = async () => {
     const pin = $("txPin").value;
     if (!/^\d{4}$/.test(pin)) { setStatus($("txStatus"), "Inserisci un PIN di esattamente 4 cifre.", "err"); return; }
     closeTx();
     $("txStart").disabled = true;
+    setStatus($("txStatus"), "Controllo che il PIN sia libero…");
+    const occupied = await scanRooms(2500);
+    if (occupied.has(pin)) {
+      $("txStart").disabled = false;
+      setStatus($("txStatus"), "Il PIN " + pin + " è già occupato. Scegline un altro (vedi «Stanze occupate»).", "err");
+      return;
+    }
     setStatus($("txStatus"), "Creo la stanza…");
     webState = "connessione…"; relayState = "connessione…";
     $("txPinShow").textContent = pin;
     $("txPin").disabled = true;
     $("txControls").classList.remove("hidden");
     $("txStart").classList.add("hidden");
+    $("txPicker").classList.add("hidden");
+    $("txRooms").textContent = "";
 
     // canale di riserva: sempre attivo
     txRelay = makeRelay(TOPIC(pin), true, (st, n) => {
@@ -289,6 +333,24 @@
       txPeer.on("disconnected", () => { try { txPeer.reconnect(); } catch (e) {} });
     }
     updateTxChan();
+  };
+
+  $("txRoomsBtn").onclick = async () => {
+    $("txRoomsBtn").disabled = true;
+    $("txRooms").textContent = "Cerco le stanze…";
+    const occ = Array.from(await scanRooms(2500)).sort();
+    $("txRooms").textContent = occ.length ? "Stanze occupate (" + occ.length + "): " + occ.join(", ") : "Nessuna stanza occupata.";
+    $("txRoomsBtn").disabled = false;
+  };
+  $("txFreeBtn").onclick = async () => {
+    $("txFreeBtn").disabled = true;
+    $("txRooms").textContent = "Cerco un PIN libero…";
+    const occ = await scanRooms(2500);
+    let pin;
+    do { pin = String(Math.floor(Math.random() * 10000)).padStart(4, "0"); } while (occ.has(pin));
+    $("txPin").value = pin;
+    $("txRooms").textContent = "PIN libero: " + pin;
+    $("txFreeBtn").disabled = false;
   };
 
   async function startCamera() {
@@ -355,6 +417,7 @@
     lastSent = ""; lastValue = null;
     $("txControls").classList.add("hidden");
     $("txStart").classList.remove("hidden");
+    $("txPicker").classList.remove("hidden");
     $("txStart").disabled = false;
     $("txPin").disabled = false;
     $("txLast").textContent = "";
